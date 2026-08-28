@@ -89,6 +89,15 @@ function repoNeedsAttention(repo) {
   return !!(repo && repo.status && (isDirty(repo.status) || isUnpushed(repo.status)))
 }
 
+function countLocalOnly(branches) {
+  var list = branches && typeof branches.length === "number" ? branches : []
+  var n = 0
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].onRemote !== true) n += 1
+  }
+  return n
+}
+
 function repoStatusLine(repo) {
   if (!repo || !repo.status) return "Status unavailable"
   var status = repo.status
@@ -101,6 +110,12 @@ function repoStatusLine(repo) {
   if (status.behind > 0) parts.push(status.behind + " behind")
   if (parts.length === 0) parts.push("Clean")
   if (status.branch) parts.push(status.branch)
+  var remoteCount = repo.remotes && typeof repo.remotes.length === "number" ? repo.remotes.length : 0
+  parts.push(remoteCount === 1 ? "1 remote" : remoteCount + " remotes")
+  var localOnly = countLocalOnly(repo.localBranches)
+  if (localOnly > 0) parts.push(localOnly + " local-only")
+  var remoteOnly = repo.remoteOnly && typeof repo.remoteOnly.length === "number" ? repo.remoteOnly.length : 0
+  if (remoteOnly > 0) parts.push(remoteOnly + " remote-only")
   return parts.join(" · ")
 }
 
@@ -167,6 +182,132 @@ function parseFindOutput(text) {
   return repos
 }
 
+var REF_FORMAT = "%(refname)\t%(objectname:short)\t%(upstream)\t%(upstream:trackshort)"
+
+function statusCommand(path) {
+  return ["git", "-C", String(path || ""), "status", "--porcelain=v2", "--branch"]
+}
+
+function remoteCommand(path) {
+  return ["git", "-C", String(path || ""), "remote"]
+}
+
+function forEachRefCommand(path) {
+  return ["git", "-C", String(path || ""), "for-each-ref", "--format", REF_FORMAT,
+    "refs/heads", "refs/remotes"]
+}
+
+function parseRemotes(text) {
+  var lines = String(text == null ? "" : text).split("\n")
+  var remotes = []
+  for (var i = 0; i < lines.length; i++) {
+    var name = lines[i].trim()
+    if (name.length === 0) continue
+    remotes.push(name)
+  }
+  return remotes
+}
+
+function shortRef(ref) {
+  var value = String(ref == null ? "" : ref)
+  if (value.indexOf("refs/remotes/") === 0) return value.slice("refs/remotes/".length)
+  if (value.indexOf("refs/heads/") === 0) return value.slice("refs/heads/".length)
+  return value
+}
+
+function parseTrackshort(value) {
+  var text = String(value == null ? "" : value)
+  var ahead = 0
+  var behind = 0
+  var aheadMatch = /ahead (\d+)/.exec(text)
+  var behindMatch = /behind (\d+)/.exec(text)
+  if (aheadMatch) ahead = Number(aheadMatch[1])
+  if (behindMatch) behind = Number(behindMatch[1])
+  return { ahead: ahead, behind: behind }
+}
+
+function parseRefs(text, currentBranch) {
+  var lines = String(text == null ? "" : text).split("\n")
+  var localByName = {}
+  var remoteHeads = []
+  var current = String(currentBranch == null ? "" : currentBranch)
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i]
+    if (line.length === 0) continue
+    var parts = line.split("\t")
+    var refname = parts[0] || ""
+    var upstream = parts.length > 2 ? parts[2] : ""
+    var track = parts.length > 3 ? parts[3] : ""
+    if (refname.indexOf("refs/heads/") === 0) {
+      var name = refname.slice("refs/heads/".length)
+      var counts = parseTrackshort(track)
+      localByName[name] = {
+        name: name,
+        current: name === current,
+        tracks: shortRef(upstream),
+        onRemote: false,
+        ahead: counts.ahead,
+        behind: counts.behind
+      }
+    } else if (refname.indexOf("refs/remotes/") === 0) {
+      var rest = refname.slice("refs/remotes/".length)
+      var slash = rest.indexOf("/")
+      if (slash <= 0) continue
+      var remote = rest.slice(0, slash)
+      var remoteName = rest.slice(slash + 1)
+      if (remoteName === "HEAD") continue
+      remoteHeads.push({ remote: remote, name: remoteName })
+    }
+  }
+  var remoteNames = {}
+  for (var r = 0; r < remoteHeads.length; r++) remoteNames[remoteHeads[r].name] = true
+  var localBranches = []
+  for (var key in localByName) {
+    if (!Object.prototype.hasOwnProperty.call(localByName, key)) continue
+    localByName[key].onRemote = remoteNames[key] === true
+    localBranches.push(localByName[key])
+  }
+  localBranches.sort(function (a, b) {
+    if (a.name < b.name) return -1
+    if (a.name > b.name) return 1
+    return 0
+  })
+  var remoteOnly = []
+  for (var n = 0; n < remoteHeads.length; n++) {
+    if (localByName[remoteHeads[n].name]) continue
+    remoteOnly.push(remoteHeads[n])
+  }
+  remoteOnly.sort(function (a, b) {
+    var left = a.remote + "/" + a.name
+    var right = b.remote + "/" + b.name
+    if (left < right) return -1
+    if (left > right) return 1
+    return 0
+  })
+  return { localBranches: localBranches, remoteOnly: remoteOnly }
+}
+
+function emptyRepo(path) {
+  return {
+    path: String(path || ""),
+    remotes: [],
+    status: null,
+    localBranches: [],
+    remoteOnly: []
+  }
+}
+
+function assembleRepo(path, status, remotes, refs) {
+  var parsed = refs && typeof refs === "object" ? refs : { localBranches: [], remoteOnly: [] }
+  return {
+    path: String(path || ""),
+    remotes: remotes && typeof remotes.length === "number" ? remotes : [],
+    status: status || null,
+    localBranches: parsed.localBranches || [],
+    remoteOnly: parsed.remoteOnly || []
+  }
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     DEFAULT_ROOTS: DEFAULT_ROOTS,
@@ -182,6 +323,13 @@ if (typeof module !== "undefined") {
     summarize: summarize,
     summaryLine: summaryLine,
     findCommand: findCommand,
-    parseFindOutput: parseFindOutput
+    parseFindOutput: parseFindOutput,
+    statusCommand: statusCommand,
+    remoteCommand: remoteCommand,
+    forEachRefCommand: forEachRefCommand,
+    parseRemotes: parseRemotes,
+    parseRefs: parseRefs,
+    emptyRepo: emptyRepo,
+    assembleRepo: assembleRepo
   }
 }

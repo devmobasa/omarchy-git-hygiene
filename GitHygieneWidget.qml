@@ -7,7 +7,7 @@ import "model/GitHygieneModel.js" as GitHygieneModel
 
 // Git repo hygiene badge: counts dirty and unpushed repos across configured
 // roots. Scans on load, on click, and on a configurable interval; each scan
-// is one `find` plus one sequential `git status` per discovered repo, all
+// is one `find` plus sequential git status/remote/for-each-ref per repo, all
 // fixed argument arrays. The badge takes the bar's active color when
 // something needs attention and dims when everything is clean.
 BarWidget {
@@ -28,18 +28,31 @@ BarWidget {
   property bool opened: false
   property bool popoutSwitchClosing: false
   property int selectedIndex: -1
+  property string panelLevel: "list"
+  property string detailPath: ""
+  property int detailBranchIndex: 0
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  // Omarchy Button.iconSize defaults to Style.font.icon, taller than the
+  // body label. Header actions share this height so an icon cannot lift
+  // one control off its neighbors. Same pattern as omarchy.reminders.
+  readonly property real headerControlHeight: Math.max(
+    Style.space(34), Style.font.body + Style.spacing.controlPaddingY * 2)
+
   function open() {
     opened = true
+    panelLevel = "list"
     selectedIndex = scannedRepos.length > 0 ? 0 : -1
     requestScan()
     Qt.callLater(ensureSelectionVisible)
   }
 
-  function close() { opened = false }
+  function close() {
+    opened = false
+    panelLevel = "list"
+  }
 
   function toggle() {
     if (opened) close()
@@ -63,9 +76,72 @@ BarWidget {
     moveSelection(direction * rowsPerPage)
   }
 
+  function drillIn(index) {
+    if (index < 0 || index >= scannedRepos.length) return
+    selectedIndex = index
+    detailPath = scannedRepos[index].path
+    detailBranchIndex = 0
+    panelLevel = "detail"
+  }
+
+  function backToList() {
+    panelLevel = "list"
+    detailPath = ""
+    Qt.callLater(ensureSelectionVisible)
+  }
+
   function openSelected() {
+    if (panelLevel === "detail") return
+    drillIn(selectedIndex)
+  }
+
+  function openSelectedFolder() {
     if (selectedIndex >= 0 && selectedIndex < scannedRepos.length)
       openRepo(scannedRepos[selectedIndex].path)
+  }
+
+  function currentRepo() {
+    if (selectedIndex < 0 || selectedIndex >= scannedRepos.length) return null
+    return scannedRepos[selectedIndex]
+  }
+
+  function currentBranches() {
+    var repo = currentRepo()
+    if (!repo || !repo.localBranches) return []
+    return repo.localBranches
+  }
+
+  function moveBranchSelection(delta) {
+    var branches = currentBranches()
+    if (branches.length === 0) return
+    detailBranchIndex = Math.max(0, Math.min(branches.length - 1,
+      (detailBranchIndex < 0 ? 0 : detailBranchIndex) + delta))
+  }
+
+  function branchAnnotation(branch) {
+    if (!branch) return ""
+    var parts = []
+    if (branch.tracks) parts.push("tracks " + branch.tracks)
+    else if (branch.onRemote !== true) parts.push("local-only")
+    if (branch.ahead > 0) parts.push(branch.ahead + " ahead")
+    if (branch.behind > 0) parts.push(branch.behind + " behind")
+    return parts.join(" · ")
+  }
+
+  function restoreDetailAfterScan() {
+    if (panelLevel !== "detail" || detailPath === "") return
+    var found = -1
+    for (var i = 0; i < scannedRepos.length; i++) {
+      if (scannedRepos[i].path === detailPath) { found = i; break }
+    }
+    if (found < 0) {
+      backToList()
+      return
+    }
+    selectedIndex = found
+    var branches = currentBranches()
+    if (detailBranchIndex >= branches.length)
+      detailBranchIndex = Math.max(0, branches.length - 1)
   }
 
   function openRepo(path) {
@@ -93,6 +169,7 @@ BarWidget {
     scanning = false
     scanError = message || ""
     summary = GitHygieneModel.summarize(scannedRepos)
+    restoreDetailAfterScan()
   }
 
   function scanNextRepo() {
@@ -102,9 +179,43 @@ BarWidget {
     }
     var next = pendingRepos[0]
     pendingRepos = pendingRepos.slice(1)
-    statusProcess.repoPath = next
-    statusProcess.command = ["git", "-C", next, "status", "--porcelain=v2", "--branch"]
-    runProcess(statusProcess)
+    gitProcess.repoPath = next
+    gitProcess.draftStatus = null
+    gitProcess.draftRemotes = []
+    startGit("status", GitHygieneModel.statusCommand(next))
+  }
+
+  function startGit(phase, command) {
+    gitProcess.phase = phase
+    gitProcess.command = command
+    Qt.callLater(function () { root.runProcess(gitProcess) })
+  }
+
+  function handleGitExit(exitCode, text) {
+    var phase = gitProcess.phase
+    if (phase === "status") {
+      if (exitCode !== 0) {
+        root.scannedRepos = root.scannedRepos.concat([GitHygieneModel.emptyRepo(gitProcess.repoPath)])
+        root.scanNextRepo()
+        return
+      }
+      gitProcess.draftStatus = GitHygieneModel.parseStatus(text)
+      startGit("remote", GitHygieneModel.remoteCommand(gitProcess.repoPath))
+      return
+    }
+    if (phase === "remote") {
+      gitProcess.draftRemotes = exitCode === 0 ? GitHygieneModel.parseRemotes(text) : []
+      startGit("refs", GitHygieneModel.forEachRefCommand(gitProcess.repoPath))
+      return
+    }
+    var status = gitProcess.draftStatus
+    var refs = exitCode === 0
+      ? GitHygieneModel.parseRefs(text, status ? status.branch : "")
+      : { localBranches: [], remoteOnly: [] }
+    root.scannedRepos = root.scannedRepos.concat([
+      GitHygieneModel.assembleRepo(gitProcess.repoPath, status, gitProcess.draftRemotes, refs)
+    ])
+    root.scanNextRepo()
   }
 
   // Quickshell emits no `exited` when a binary cannot be started, only
@@ -132,22 +243,23 @@ BarWidget {
   }
 
   Process {
-    id: statusProcess
+    id: gitProcess
     property bool exitSeen: false
     property string repoPath: ""
+    property string phase: "status"
+    property var draftStatus: null
+    property var draftRemotes: []
     command: ["git", "--version"]
     onRunningChanged: if (!running && !exitSeen) root.finishScan("git could not be started")
 
     stdout: StdioCollector {
+      id: gitStdout
       waitForEnd: true
-      onStreamFinished: {
-        statusProcess.exitSeen = true
-        root.scannedRepos = root.scannedRepos.concat([{
-          path: statusProcess.repoPath,
-          status: GitHygieneModel.parseStatus(text)
-        }])
-        root.scanNextRepo()
-      }
+    }
+
+    onExited: function (exitCode) {
+      exitSeen = true
+      root.handleGitExit(exitCode, String(gitStdout.text || ""))
     }
   }
 
@@ -226,19 +338,40 @@ BarWidget {
 
       Keys.priority: Keys.BeforeItem
       Keys.onPressed: function (event) {
-        if (event.key === Qt.Key_Escape) root.close()
-        else if (event.key === Qt.Key_Down || event.text === "j") root.moveSelection(1)
-        else if (event.key === Qt.Key_Up || event.text === "k") root.moveSelection(-1)
-        else if (event.key === Qt.Key_PageDown) root.pageSelection(1)
-        else if (event.key === Qt.Key_PageUp) root.pageSelection(-1)
-        else if (event.key === Qt.Key_Home) {
-          root.selectedIndex = root.scannedRepos.length > 0 ? 0 : -1
-          root.ensureSelectionVisible()
+        var detail = root.panelLevel === "detail"
+        if (event.key === Qt.Key_Escape) {
+          if (detail) root.backToList()
+          else root.close()
+        } else if (event.text === "h" && detail) {
+          root.backToList()
+        } else if (event.text === "o") {
+          root.openSelectedFolder()
+        } else if (event.key === Qt.Key_Down || event.text === "j") {
+          if (detail) root.moveBranchSelection(1)
+          else root.moveSelection(1)
+        } else if (event.key === Qt.Key_Up || event.text === "k") {
+          if (detail) root.moveBranchSelection(-1)
+          else root.moveSelection(-1)
+        } else if (event.key === Qt.Key_PageDown) {
+          if (!detail) root.pageSelection(1)
+        } else if (event.key === Qt.Key_PageUp) {
+          if (!detail) root.pageSelection(-1)
+        } else if (event.key === Qt.Key_Home) {
+          if (detail) root.detailBranchIndex = 0
+          else {
+            root.selectedIndex = root.scannedRepos.length > 0 ? 0 : -1
+            root.ensureSelectionVisible()
+          }
         } else if (event.key === Qt.Key_End) {
-          root.selectedIndex = root.scannedRepos.length - 1
-          root.ensureSelectionVisible()
+          if (detail) {
+            var branches = root.currentBranches()
+            root.detailBranchIndex = Math.max(0, branches.length - 1)
+          } else {
+            root.selectedIndex = root.scannedRepos.length - 1
+            root.ensureSelectionVisible()
+          }
         } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-          root.openSelected()
+          if (!detail) root.openSelected()
         } else if (event.text === "r" || event.text === "R") {
           root.requestScan()
         } else {
@@ -254,20 +387,28 @@ BarWidget {
         anchors.right: parent.right
         spacing: Style.space(5)
 
-        Row {
+        Item {
           width: parent.width
-          spacing: Style.space(8)
+          implicitHeight: Math.max(headerTitles.implicitHeight, headerActions.implicitHeight)
 
           Column {
-            width: parent.width - refreshButton.width - parent.spacing
+            id: headerTitles
+            anchors.left: parent.left
+            anchors.right: headerActions.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
 
             Text {
-              text: "Git repositories"
+              width: parent.width
+              text: root.panelLevel === "detail" && root.currentRepo()
+                ? GitHygieneModel.repoLabel(root.currentRepo().path)
+                : "Git repositories"
               color: Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.heading
               font.bold: true
+              elide: Text.ElideRight
             }
 
             Text {
@@ -280,13 +421,44 @@ BarWidget {
             }
           }
 
-          Button {
-            id: refreshButton
-            bordered: true
-            iconText: "󰑓"
-            text: "Refresh"
-            enabled: !root.scanning
-            onClicked: root.requestScan()
+          Row {
+            id: headerActions
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
+
+            Button {
+              id: backButton
+              visible: root.panelLevel === "detail"
+              bordered: true
+              iconText: "󰁍"
+              text: "Back"
+              iconSize: Style.font.body
+              implicitHeight: root.headerControlHeight
+              onClicked: root.backToList()
+            }
+
+            Button {
+              id: openFolderButton
+              visible: root.panelLevel === "detail"
+              bordered: true
+              iconText: "󰉋"
+              text: "Open"
+              iconSize: Style.font.body
+              implicitHeight: root.headerControlHeight
+              onClicked: root.openSelectedFolder()
+            }
+
+            Button {
+              id: refreshButton
+              bordered: true
+              iconText: "󰑓"
+              text: "Refresh"
+              iconSize: Style.font.body
+              implicitHeight: root.headerControlHeight
+              enabled: !root.scanning
+              onClicked: root.requestScan()
+            }
           }
         }
 
@@ -306,7 +478,7 @@ BarWidget {
       Text {
         id: emptyLabel
         anchors.centerIn: repoList
-        visible: root.scannedRepos.length === 0
+        visible: root.panelLevel === "list" && root.scannedRepos.length === 0
         text: root.scanning ? "Discovering repositories…" : "No repositories found"
         color: Qt.darker(Color.popups.text, 1.35)
         font.family: Style.font.family
@@ -315,6 +487,7 @@ BarWidget {
 
       ListView {
         id: repoList
+        visible: root.panelLevel === "list"
         anchors.top: panelHeader.bottom
         anchors.topMargin: Style.space(6)
         anchors.left: parent.left
@@ -402,7 +575,136 @@ BarWidget {
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onEntered: root.selectedIndex = repoRow.index
-            onClicked: root.openRepo(repoRow.modelData.path)
+            onClicked: root.drillIn(repoRow.index)
+          }
+        }
+      }
+
+      Flickable {
+        id: detailView
+        visible: root.panelLevel === "detail"
+        anchors.top: panelHeader.bottom
+        anchors.topMargin: Style.space(6)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: helpText.top
+        anchors.bottomMargin: Style.space(6)
+        clip: true
+        contentWidth: width
+        contentHeight: detailColumn.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+
+        Column {
+          id: detailColumn
+          width: detailView.width
+          spacing: Style.space(8)
+
+          Text {
+            width: parent.width
+            visible: root.currentRepo() !== null
+            text: root.currentRepo()
+              ? GitHygieneModel.repoStatusLine(root.currentRepo())
+              : ""
+            color: Qt.darker(Color.popups.text, 1.25)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            visible: root.currentRepo() && root.currentRepo().remotes && root.currentRepo().remotes.length > 0
+            text: "Remotes"
+            color: Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: true
+          }
+
+          Repeater {
+            model: root.currentRepo() && root.currentRepo().remotes ? root.currentRepo().remotes : []
+            Text {
+              required property var modelData
+              width: detailColumn.width
+              text: String(modelData)
+              color: Qt.darker(Color.popups.text, 1.2)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+
+          Text {
+            visible: root.currentBranches().length > 0
+            text: "Local branches"
+            color: Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: true
+          }
+
+          Repeater {
+            model: root.currentBranches()
+            Rectangle {
+              required property var modelData
+              required property int index
+              width: detailColumn.width
+              height: Style.space(48)
+              radius: Style.space(6)
+              color: root.detailBranchIndex === index
+                ? Style.hoverFillFor(Color.popups.text, Color.accent)
+                : "transparent"
+              border.width: root.detailBranchIndex === index ? 1 : 0
+              border.color: Color.accent
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.topMargin: Style.space(6)
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(8)
+                text: (modelData.current ? "* " : "") + modelData.name
+                color: Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                elide: Text.ElideRight
+              }
+
+              Text {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: Style.space(6)
+                anchors.leftMargin: Style.space(8)
+                anchors.rightMargin: Style.space(8)
+                text: root.branchAnnotation(modelData)
+                color: Qt.darker(Color.popups.text, 1.3)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          Text {
+            visible: root.currentRepo() && root.currentRepo().remoteOnly && root.currentRepo().remoteOnly.length > 0
+            text: "Remote-only"
+            color: Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: true
+          }
+
+          Repeater {
+            model: root.currentRepo() && root.currentRepo().remoteOnly ? root.currentRepo().remoteOnly : []
+            Text {
+              required property var modelData
+              width: detailColumn.width
+              text: modelData.remote + "/" + modelData.name
+              color: Qt.darker(Color.popups.text, 1.2)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
           }
         }
       }
@@ -412,7 +714,9 @@ BarWidget {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        text: "Wheel to scroll · ↑/↓ select · PgUp/PgDn page · Enter opens folder · R refreshes"
+        text: root.panelLevel === "detail"
+          ? "Esc/h back · o opens folder · R refreshes"
+          : "Wheel to scroll · ↑/↓ select · Enter opens repo · o opens folder · R refreshes"
         color: Qt.darker(Color.popups.text, 1.45)
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
