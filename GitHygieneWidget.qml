@@ -7,7 +7,7 @@ import "model/GitHygieneModel.js" as GitHygieneModel
 
 // Git repo hygiene badge: counts dirty and unpushed repos across configured
 // roots. Scans on load, on click, and on a configurable interval; each scan
-// is one `find` plus one sequential `git status` per discovered repo, all
+// is one `find` plus sequential git status/remote/for-each-ref per repo, all
 // fixed argument arrays. The badge takes the bar's active color when
 // something needs attention and dims when everything is clean.
 BarWidget {
@@ -102,9 +102,43 @@ BarWidget {
     }
     var next = pendingRepos[0]
     pendingRepos = pendingRepos.slice(1)
-    statusProcess.repoPath = next
-    statusProcess.command = ["git", "-C", next, "status", "--porcelain=v2", "--branch"]
-    runProcess(statusProcess)
+    gitProcess.repoPath = next
+    gitProcess.draftStatus = null
+    gitProcess.draftRemotes = []
+    startGit("status", GitHygieneModel.statusCommand(next))
+  }
+
+  function startGit(phase, command) {
+    gitProcess.phase = phase
+    gitProcess.command = command
+    Qt.callLater(function () { root.runProcess(gitProcess) })
+  }
+
+  function handleGitExit(exitCode, text) {
+    var phase = gitProcess.phase
+    if (phase === "status") {
+      if (exitCode !== 0) {
+        root.scannedRepos = root.scannedRepos.concat([GitHygieneModel.emptyRepo(gitProcess.repoPath)])
+        root.scanNextRepo()
+        return
+      }
+      gitProcess.draftStatus = GitHygieneModel.parseStatus(text)
+      startGit("remote", GitHygieneModel.remoteCommand(gitProcess.repoPath))
+      return
+    }
+    if (phase === "remote") {
+      gitProcess.draftRemotes = exitCode === 0 ? GitHygieneModel.parseRemotes(text) : []
+      startGit("refs", GitHygieneModel.forEachRefCommand(gitProcess.repoPath))
+      return
+    }
+    var status = gitProcess.draftStatus
+    var refs = exitCode === 0
+      ? GitHygieneModel.parseRefs(text, status ? status.branch : "")
+      : { localBranches: [], remoteOnly: [] }
+    root.scannedRepos = root.scannedRepos.concat([
+      GitHygieneModel.assembleRepo(gitProcess.repoPath, status, gitProcess.draftRemotes, refs)
+    ])
+    root.scanNextRepo()
   }
 
   // Quickshell emits no `exited` when a binary cannot be started, only
@@ -132,22 +166,23 @@ BarWidget {
   }
 
   Process {
-    id: statusProcess
+    id: gitProcess
     property bool exitSeen: false
     property string repoPath: ""
+    property string phase: "status"
+    property var draftStatus: null
+    property var draftRemotes: []
     command: ["git", "--version"]
     onRunningChanged: if (!running && !exitSeen) root.finishScan("git could not be started")
 
     stdout: StdioCollector {
+      id: gitStdout
       waitForEnd: true
-      onStreamFinished: {
-        statusProcess.exitSeen = true
-        root.scannedRepos = root.scannedRepos.concat([{
-          path: statusProcess.repoPath,
-          status: GitHygieneModel.parseStatus(text)
-        }])
-        root.scanNextRepo()
-      }
+    }
+
+    onExited: function (exitCode) {
+      exitSeen = true
+      root.handleGitExit(exitCode, String(gitStdout.text || ""))
     }
   }
 

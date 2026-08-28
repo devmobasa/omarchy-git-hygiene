@@ -55,7 +55,7 @@ assert.equal(model.isDirty(messyStatus), true)
 assert.equal(model.isUnpushed(messyStatus), true)
 assert.equal(model.repoNeedsAttention({ path: '/r/messy', status: messyStatus }), true)
 assert.equal(model.repoStatusLine({ path: '/r/messy', status: messyStatus }),
-  '3 staged · 2 modified · 1 conflicted · 2 untracked · 2 ahead · 1 behind · feature')
+  '3 staged · 2 modified · 1 conflicted · 2 untracked · 2 ahead · 1 behind · feature · 0 remotes')
 
 // No upstream: never counted as unpushed (nothing to push to).
 const noUpstream = model.parseStatus('# branch.head local\n')
@@ -64,8 +64,26 @@ assert.equal(model.isUnpushed(noUpstream), false)
 
 assert.equal(model.parseStatus('').branch, '')
 assert.equal(model.isDirty(model.parseStatus(null)), false)
-assert.equal(model.repoStatusLine({ path: '/r/clean', status: cleanStatus }), 'Clean · master')
+assert.equal(model.repoStatusLine({ path: '/r/clean', status: cleanStatus }), 'Clean · master · 0 remotes')
 assert.equal(model.repoStatusLine(null), 'Status unavailable')
+
+const inventoryRepo = {
+  path: '/r/omarchy',
+  status: cleanStatus,
+  remotes: ['origin', 'upstream'],
+  localBranches: [
+    { name: 'main', current: true, tracks: 'origin/main', onRemote: true, ahead: 0, behind: 0 },
+    { name: 'feat/x', current: false, tracks: '', onRemote: false, ahead: 0, behind: 0 }
+  ],
+  remoteOnly: [{ remote: 'origin', name: 'dependabot/foo' }]
+}
+assert.equal(model.repoStatusLine(inventoryRepo),
+  'Clean · master · 2 remotes · 1 local-only · 1 remote-only')
+assert.equal(model.repoNeedsAttention(inventoryRepo), false)
+const onlyInventory = model.summarize([inventoryRepo])
+assert.equal(onlyInventory.attention, false)
+assert.equal(onlyInventory.dirtyCount, 0)
+assert.equal(onlyInventory.unpushedCount, 0)
 
 // ---- summary ----------------------------------------------------------------
 
@@ -104,5 +122,72 @@ assert.ok(cmd.indexOf('%h\\n') !== -1)
 assert.deepEqual(model.parseFindOutput('/a/repo2\n/a/repo1\n/a/repo1\n\n'),
   ['/a/repo1', '/a/repo2'], 'deduplicated and sorted')
 assert.deepEqual(model.parseFindOutput(''), [])
+
+// ---- remotes and refs -------------------------------------------------------
+
+assert.deepEqual(model.statusCommand('/r/a'),
+  ['git', '-C', '/r/a', 'status', '--porcelain=v2', '--branch'])
+assert.deepEqual(model.remoteCommand('/r/a'),
+  ['git', '-C', '/r/a', 'remote'])
+const refCmd = model.forEachRefCommand('/r/a')
+assert.equal(refCmd[0], 'git')
+assert.ok(refCmd.indexOf('for-each-ref') !== -1)
+assert.ok(refCmd.indexOf('refs/heads') !== -1)
+assert.ok(refCmd.indexOf('refs/remotes') !== -1)
+assert.ok(refCmd.indexOf('%(refname)\t%(objectname:short)\t%(upstream)\t%(upstream:trackshort)') !== -1)
+
+assert.deepEqual(model.parseRemotes('origin\nupstream\n\n'), ['origin', 'upstream'])
+assert.deepEqual(model.parseRemotes(''), [])
+assert.deepEqual(model.parseRemotes(null), [])
+
+const refsText = [
+  'refs/heads/main\tabc\trefs/remotes/origin/main\t[ahead 2]',
+  'refs/heads/feat/x\tdef\t\t',
+  'refs/heads/tracked-missing\tghi\trefs/remotes/origin/tracked-missing\t[gone]',
+  'refs/heads/behindish\tbbb\trefs/remotes/origin/behindish\t[ahead 1, behind 3]',
+  'refs/remotes/origin/main\tabc\t\t',
+  'refs/remotes/origin/HEAD\txyz\t\t',
+  'refs/remotes/origin/dependabot/foo\tzzz\t\t',
+  'refs/remotes/origin/feat/x-not\tqqq\t\t',
+  ''
+].join('\n')
+const refs = model.parseRefs(refsText, 'main')
+assert.equal(refs.localBranches.length, 4)
+const byName = {}
+refs.localBranches.forEach(function (b) { byName[b.name] = b })
+assert.equal(byName.main.current, true)
+assert.equal(byName.main.tracks, 'origin/main')
+assert.equal(byName.main.onRemote, true)
+assert.equal(byName.main.ahead, 2)
+assert.equal(byName.main.behind, 0)
+assert.equal(byName['feat/x'].current, false)
+assert.equal(byName['feat/x'].onRemote, false)
+assert.equal(byName['feat/x'].tracks, '')
+assert.equal(byName['tracked-missing'].onRemote, false)
+assert.equal(byName['tracked-missing'].tracks, 'origin/tracked-missing')
+assert.equal(byName['tracked-missing'].ahead, 0)
+assert.equal(byName['tracked-missing'].behind, 0)
+assert.equal(byName.behindish.ahead, 1)
+assert.equal(byName.behindish.behind, 3)
+assert.deepEqual(refs.remoteOnly, [
+  { remote: 'origin', name: 'dependabot/foo' },
+  { remote: 'origin', name: 'feat/x-not' }
+])
+
+const detached = model.parseRefs('refs/heads/main\tabc\t\t\n', '(detached)')
+assert.equal(detached.localBranches[0].current, false)
+
+const assembled = model.assembleRepo(
+  '/r/a',
+  model.parseStatus('# branch.head main\n'),
+  ['origin'],
+  refs
+)
+assert.equal(assembled.path, '/r/a')
+assert.deepEqual(assembled.remotes, ['origin'])
+assert.equal(assembled.status.branch, 'main')
+assert.equal(assembled.localBranches.length, 4)
+assert.equal(model.emptyRepo('/r/b').status, null)
+assert.deepEqual(model.emptyRepo('/r/b').remotes, [])
 
 console.log('ok - git hygiene model')
