@@ -15,6 +15,29 @@
     "description": "Dirty and unpushed repo badge",
     "category": "Plugin",
     "allowMultiple": false,
-    "defaultSection": "right"
+    "defaultSection": "right",
+    "defaults": {
+      "roots": ["~/code"],
+      "scanIntervalMinutes": 10,
+      "fetchOnScan": "Off"
+    },
+    "schema": [
+      {
+        "key": "scanIntervalMinutes",
+        "type": "integer",
+        "label": "Scan interval (minutes)",
+        "min": 0,
+        "max": 1440,
+        "step": 1,
+        "defaultValue": 10
+      },
+      {
+        "key": "fetchOnScan",
+        "type": "enum",
+        "label": "Fetch remotes on scan",
+        "options": ["Off", "On"],
+        "defaultValue": "Off"
+      }
+    ]
   }
 }

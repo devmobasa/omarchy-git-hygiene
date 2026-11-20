@@ -6,10 +6,16 @@ never-pushed commits stop hiding.
 
 The `󰊢` chip takes the bar's active color when repos need attention and
 dims when everything is clean. The tooltip names the offenders
-(`2 dirty (nexus, dots) · 1 unpushed (game-mode)`); click to rescan.
+(`2 dirty (nexus, dots) · 1 unpushed (game-mode)`). Click the chip to
+browse; click a row to open that folder.
 
-A branch with no upstream is never counted as unpushed — there is nothing
-to push to.
+Each repo line also shows remote count, and local-only / remote-only
+branch counts when those are non-zero. Those extra facts do not light the
+chip. A branch with no upstream is never counted as unpushed.
+
+Enter or click drills into a repo (remotes, local branches, remote-only
+branches). `o` opens the folder. Esc or `h` on the detail view returns to
+the list.
 
 ## Install
 
@@ -25,6 +31,11 @@ Inline on the bar layout entry (`omarchy bar set community.git-hygiene <key> <va
 | --- | --- | --- |
 | `roots` | `["~/code"]` | Directories scanned (3 levels deep) for repos |
 | `scanIntervalMinutes` | `10` | Ambient rescan cadence; `0` scans only on click |
+| `fetchOnScan` | `Off` | `On` runs `git fetch --all --prune` before each repo's local scan |
+
+The list has Fetch all. The detail view has Fetch for that repo. Interval
+scans do not fetch unless `fetchOnScan` is `On`. Fetch never prompts for
+credentials (`GIT_TERMINAL_PROMPT=0`).
 
 ## Scripting
 

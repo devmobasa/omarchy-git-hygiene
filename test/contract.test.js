@@ -28,10 +28,21 @@ assert.match(widget, /bar: root\.bar/)
 assert.match(widget, /GitHygieneModel\.findCommand/, 'discovery command built by the model')
 assert.match(widget, /GitHygieneModel\.parseFindOutput/, 'discovery parses through the model')
 assert.match(widget, /GitHygieneModel\.parseStatus/, 'status parses through the model')
+assert.match(widget, /GitHygieneModel\.parseRemotes/, 'remotes parse through the model')
+assert.match(widget, /GitHygieneModel\.parseRefs/, 'refs parse through the model')
+assert.match(widget, /GitHygieneModel\.assembleRepo/, 'repo records assemble through the model')
+assert.match(widget, /GitHygieneModel\.emptyRepo/, 'failed status uses emptyRepo')
 assert.match(widget, /GitHygieneModel\.summarize/, 'the badge state comes from the model')
 assert.match(widget, /GitHygieneModel\.normalizeRoots/, 'roots validate through the model')
-assert.match(widget, /"git", "-C", next, "status", "--porcelain=v2", "--branch"/,
-  'per-repo status is a fixed argument array')
+assert.match(widget, /GitHygieneModel\.statusCommand/, 'status argv comes from the model')
+assert.match(widget, /GitHygieneModel\.remoteCommand/, 'remote argv comes from the model')
+assert.match(widget, /GitHygieneModel\.forEachRefCommand/, 'for-each-ref argv comes from the model')
+assert.match(widget, /GitHygieneModel\.fetchCommand/, 'fetch argv comes from the model')
+assert.match(widget, /GitHygieneModel\.fetchOnScanEnabled/, 'interval fetch is gated by the model')
+assert.match(widget, /GIT_TERMINAL_PROMPT/)
+assert.match(widget, /function requestFetchAll\(/)
+assert.match(widget, /function requestFetchRepo\(/)
+assert.doesNotMatch(widget, /"git", "-C", next, "status"/)
 assert.equal((widget.match(/\bProcess\s*\{/g) || []).length, 3,
   'one find process, one reusable git process, and one fixed-argument folder opener')
 assert.match(widget, /if \(scanning \|\| roots\.length === 0\) return/, 'scans are serialized')
@@ -47,15 +58,33 @@ assert.match(widget, /GitHygieneModel\.scanIntervalMs/)
 assert.doesNotMatch(widget, /execDetached|bash -c|sh -c/)
 assert.doesNotMatch(widget, /#[0-9a-fA-F]{6}/)
 
-// Click opens a keyboard-accessible, scrollable repository browser. Folder
-// paths still come only from the discovered repo list and never enter a shell.
+// Two-level panel: Enter/click drills in, o opens the folder, Esc/h on
+// detail returns to the list. Folder paths still come only from the
+// discovered repo list and never enter a shell.
 assert.match(widget, /KeyboardPanel \{/)
 assert.match(widget, /ListView \{/)
 assert.match(widget, /Qt\.Key_PageDown/)
 assert.match(widget, /Qt\.Key_PageUp/)
+assert.match(widget, /function drillIn\(/)
+assert.match(widget, /function backToList\(/)
+assert.match(widget, /panelLevel/)
+assert.match(widget, /event\.text === "o"/)
+assert.match(widget, /event\.text === "h"/)
+assert.match(widget, /onClicked: root\.drillIn\(/)
 assert.match(widget, /\["xdg-open", path\]/)
 assert.match(widget, /if \(!allowed\) return/)
-assert.match(widget, /onClicked: root\.openRepo\(repoRow\.modelData\.path\)/)
+assert.doesNotMatch(widget, /onClicked: root\.openRepo\(/)
+assert.doesNotMatch(widget, /checkout/)
+
+// Header actions share one height. Omarchy Button.iconSize defaults to
+// Style.font.icon, which is taller than the body label, so a Refresh
+// icon otherwise lifts that one control off the text-only buttons.
+assert.match(widget, /headerControlHeight/)
+assert.match(widget, /id: headerActions/)
+assert.ok((widget.match(/implicitHeight: root\.headerControlHeight/g) || []).length >= 3,
+  'header actions use the shared height')
+assert.ok((widget.match(/iconSize: Style\.font\.body/g) || []).length >= 3,
+  'header icons match the label size instead of Style.font.icon')
 
 assert.match(widget, /IpcHandler \{/)
 assert.match(widget, /target: "community\.git-hygiene"/)
